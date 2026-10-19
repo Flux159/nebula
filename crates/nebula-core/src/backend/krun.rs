@@ -608,7 +608,11 @@ pub fn run_worker(spec_json: &str) -> Result<std::convert::Infallible> {
         // Every WHP guest: see tsc_args. The frequency only where the guest
         // can't read it from leaf 0x15.
         if cfg!(all(windows, target_arch = "x86_64")) {
-            let khz = if guest_calibrates_against_pit() { host_tsc_khz() } else { None };
+            let khz = if guest_calibrates_against_pit() {
+                host_tsc_khz()
+            } else {
+                None
+            };
             cmdline.push_str(&tsc_args(khz));
         }
         if debug && cfg!(windows) {
