@@ -495,10 +495,45 @@ mod init {
         }
     }
 
+    /// Remove any files left in `dir` on the root filesystem before mounting a
+    /// tmpfs over it, so an install whose rootfs already filled with old logs
+    /// reclaims that space on boot instead of hiding it beneath the mount.
+    fn clear_dir(dir: &std::path::Path) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// Mount /var/log on a bounded tmpfs so guest daemon logs cannot fill the
+    /// root filesystem across boots or during a retry loop.
+    fn setup_var_log() {
+        clear_dir(std::path::Path::new("/var/log"));
+        mount("tmpfs", "/var/log", "tmpfs", 0, Some("mode=0755,size=32m"));
+    }
+
+    /// Spawn every service in `services` that is not already running (e.g.
+    /// vessel-agent, which is started early before data-disk and network
+    /// setup). Preserving its live pid avoids spawning a duplicate copy whose
+    /// vsock bind retry loop would spin forever and orphan the first pid.
+    fn start_unstarted<F: FnMut(&Service) -> libc::pid_t>(services: &mut [Service], mut spawn: F) {
+        for svc in services.iter_mut() {
+            if svc.pid <= 0 {
+                svc.pid = spawn(svc);
+            }
+        }
+    }
+
     fn vessel_mode() -> ! {
         attach_console();
         let _ = std::fs::write("/proc/sys/kernel/hostname", "nebula");
-        let _ = std::fs::create_dir_all("/var/log");
+        setup_var_log();
         let phase = |label: &str| {
             let up = std::fs::read_to_string("/proc/uptime").unwrap_or_default();
             let secs = up.split_whitespace().next().unwrap_or("?").to_string();
@@ -600,10 +635,9 @@ mod init {
                 pid: -1,
             });
         }
-        // Stagger startup so wait_for dependencies resolve in order.
-        for svc in services.iter_mut() {
-            svc.pid = spawn_service(svc);
-        }
+        // Stagger startup so wait_for dependencies resolve in order. Skip
+        // services already spawned early (vessel-agent).
+        start_unstarted(&mut services, spawn_service);
 
         // Supervise: restart dead services; reap all zombies (we are PID 1).
         loop {
@@ -645,6 +679,61 @@ mod init {
             assert_eq!(hex_decode(""), Some(String::new()));
             assert_eq!(hex_decode("abc"), None); // odd length
             assert_eq!(hex_decode("zz"), None); // non-hex
+        }
+
+        #[test]
+        fn start_unstarted_skips_already_running_services() {
+            let mut services = vec![
+                Service {
+                    name: "vessel-agent",
+                    cmd: AGENT_PATH,
+                    args: &[],
+                    wait_for: None,
+                    pid: 42,
+                },
+                Service {
+                    name: "slimd",
+                    cmd: "/usr/local/bin/slimd",
+                    args: &[],
+                    wait_for: Some(DATA_MNT),
+                    pid: -1,
+                },
+                Service {
+                    name: "vessel-display",
+                    cmd: DISPLAY_PATH,
+                    args: &[],
+                    wait_for: None,
+                    pid: 0,
+                },
+            ];
+            let mut spawned = Vec::new();
+            let mut next_pid = 100;
+            start_unstarted(&mut services, |svc| {
+                spawned.push(svc.name);
+                let pid = next_pid;
+                next_pid += 1;
+                pid
+            });
+            assert_eq!(spawned, vec!["slimd", "vessel-display"]);
+            assert_eq!(services[0].pid, 42);
+            assert_eq!(services[1].pid, 100);
+            assert_eq!(services[2].pid, 101);
+        }
+
+        #[test]
+        fn clear_dir_removes_files_and_subdirs_without_removing_dir() {
+            let base = std::env::temp_dir()
+                .join(format!("nebula-init-clear-dir-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("nested")).unwrap();
+            std::fs::write(base.join("vessel-agent.log"), b"old log").unwrap();
+            std::fs::write(base.join("nested/child.log"), b"nested log").unwrap();
+
+            clear_dir(&base);
+
+            assert!(base.is_dir());
+            assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
