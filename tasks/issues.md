@@ -52,9 +52,12 @@ limitations; routine TODOs live in code.)
   live vessel: pids 66 and 94 both running `/usr/bin/vessel-agent`. The first
   is orphaned — `waitpid` matches only the recorded (second) pid, so if the
   original dies nothing restarts it — and the loser of the vsock:1024 bind
-  race retries forever. Harmless in practice today, which is why it went
-  unnoticed. Fix is a one-liner (skip services whose pid is already > 0 in
-  that loop), deliberately not bundled into the display change.
+  race retries forever. **Done (2026-12-06):** turned out not to be harmless —
+  the duplicate's retry loop appended to `/var/log/vessel-agent.log` on ext4
+  across runs until a Windows user's 1 GiB `rootfs.img` filled completely and
+  the agent failed to start. `nebula-init` now skips services with `pid > 0`
+  in the startup loop, and clears and mounts `/var/log` on a 32 MiB bounded
+  `tmpfs` so guest daemon logs can never fill `rootfs.img`.
 
 - **(2026-08-25, display bridge) Input needs a kernel rebuild.**
   `nebula-display` replays host input through `/dev/uinput`, which needs
