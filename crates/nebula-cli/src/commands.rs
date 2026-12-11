@@ -1,6 +1,6 @@
 //! `nebula` command implementations (Phase 1 set).
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -258,35 +258,155 @@ pub fn status() -> anyhow::Result<()> {
     }
 }
 
-pub fn exec(cmd: Vec<String>) -> anyhow::Result<()> {
-    anyhow::ensure!(!cmd.is_empty(), "usage: nebula exec <cmd> [args…]");
-    let req = DaemonRequest::Agent {
-        request: AgentRequest::Exec {
-            cmd: cmd[0].clone(),
-            args: cmd[1..].to_vec(),
-            env: vec![],
-            timeout_ms: 60_000,
-        },
-    };
-    match client::request(&req)? {
-        DaemonResponse::Agent {
-            response: AgentResponse::Exec(r),
-        } => {
-            print!("{}", r.stdout);
-            eprint!("{}", r.stderr);
-            if r.timed_out {
-                eprintln!("nebula: command timed out");
-            }
-            std::process::exit(r.exit_code);
+/// Fallback timeout when talking to an older guest agent that does not support
+/// `ExecStream` (and interprets `timeout_ms: 0` as an immediate timeout).
+pub const FALLBACK_EXEC_TIMEOUT_MS: u64 = 86_400_000;
+
+/// Outcome of reading an `ExecEvent` JSON-lines stream.
+pub enum StreamOutcome {
+    Done {
+        exit_code: i32,
+        timed_out: bool,
+    },
+    /// Older guest agent (pre-ExecStream) rejected the op; fall back to
+    /// buffered `AgentRequest::Exec`.
+    Unsupported,
+}
+
+/// Stream `ExecEvent` JSON lines from `reader` directly to host stdout/stderr.
+/// `_keepalive` holds the write half of the connection open until the command
+/// exits so the guest agent doesn't interpret EOF as a client disconnect.
+pub fn pump_exec_stream(
+    mut reader: std::io::BufReader<nebula_core::ipc::IpcStream>,
+    _keepalive: nebula_core::ipc::IpcStream,
+) -> anyhow::Result<StreamOutcome> {
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    let mut line = String::new();
+    let mut first = true;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            bail!("exec stream closed before exit event");
         }
-        DaemonResponse::Agent {
-            response: AgentResponse::Error { message },
-        } => {
-            bail!("exec failed: {message}")
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<ExecEvent>(trimmed) {
+            Ok(ExecEvent::Stdout { data }) => {
+                first = false;
+                let bytes =
+                    b64_decode(&data).map_err(|e| anyhow::anyhow!("bad stdout chunk: {e}"))?;
+                stdout.write_all(&bytes)?;
+                stdout.flush()?;
+            }
+            Ok(ExecEvent::Stderr { data }) => {
+                first = false;
+                let bytes =
+                    b64_decode(&data).map_err(|e| anyhow::anyhow!("bad stderr chunk: {e}"))?;
+                stderr.write_all(&bytes)?;
+                stderr.flush()?;
+            }
+            Ok(ExecEvent::Exit {
+                exit_code,
+                timed_out,
+            }) => {
+                return Ok(StreamOutcome::Done {
+                    exit_code,
+                    timed_out,
+                });
+            }
+            Ok(ExecEvent::Error { message }) => {
+                bail!("exec failed: {message}");
+            }
+            Err(parse_err) => {
+                if first {
+                    if let Ok(AgentResponse::Error { message }) =
+                        serde_json::from_str::<AgentResponse>(trimmed)
+                    {
+                        if message.contains("unknown variant") || message.contains("exec_stream") {
+                            return Ok(StreamOutcome::Unsupported);
+                        }
+                        bail!("exec failed: {message}");
+                    }
+                }
+                bail!("bad exec stream frame: {parse_err}");
+            }
+        }
+    }
+}
+
+pub fn exec(cmd: Vec<String>, timeout_secs: Option<u64>) -> anyhow::Result<()> {
+    anyhow::ensure!(!cmd.is_empty(), "usage: nebula exec <cmd> [args…]");
+    let timeout_ms = timeout_secs.unwrap_or(0).saturating_mul(1000);
+
+    // Try streaming exec first (live stdout/stderr, no output cap).
+    let stream = client::connect()?;
+    let stream_req = DaemonRequest::ExecStream {
+        cmd: cmd[0].clone(),
+        args: cmd[1..].to_vec(),
+        env: vec![],
+        timeout_ms,
+    };
+    let (resp, (reader, writer)) = client::request_on(stream, &stream_req)?;
+    let fallback = match resp {
+        DaemonResponse::ExecStarted => match pump_exec_stream(reader, writer)? {
+            StreamOutcome::Done {
+                exit_code,
+                timed_out,
+            } => {
+                if timed_out {
+                    eprintln!("nebula: command timed out");
+                }
+                std::process::exit(exit_code);
+            }
+            StreamOutcome::Unsupported => true,
+        },
+        DaemonResponse::Error { message }
+            if message.contains("unknown variant") || message.contains("exec_stream") =>
+        {
+            true
         }
         DaemonResponse::Error { message } => bail!("{message}"),
         other => bail!("unexpected response: {other:?}"),
+    };
+
+    if fallback {
+        let fallback_timeout_ms = match timeout_secs {
+            Some(s) if s > 0 => s.saturating_mul(1000),
+            _ => FALLBACK_EXEC_TIMEOUT_MS,
+        };
+        let req = DaemonRequest::Agent {
+            request: AgentRequest::Exec {
+                cmd: cmd[0].clone(),
+                args: cmd[1..].to_vec(),
+                env: vec![],
+                timeout_ms: fallback_timeout_ms,
+            },
+        };
+        match client::request(&req)? {
+            DaemonResponse::Agent {
+                response: AgentResponse::Exec(r),
+            } => {
+                print!("{}", r.stdout);
+                eprint!("{}", r.stderr);
+                if r.timed_out {
+                    eprintln!("nebula: command timed out");
+                }
+                std::process::exit(r.exit_code);
+            }
+            DaemonResponse::Agent {
+                response: AgentResponse::Error { message },
+            } => {
+                bail!("exec failed: {message}")
+            }
+            DaemonResponse::Error { message } => bail!("{message}"),
+            other => bail!("unexpected response: {other:?}"),
+        }
     }
+    Ok(())
 }
 
 pub fn shell() -> anyhow::Result<()> {

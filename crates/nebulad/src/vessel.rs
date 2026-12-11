@@ -218,6 +218,21 @@ impl Vessel {
         Ok(serde_json::from_str(resp_line.trim())?)
     }
 
+    /// Open a streaming exec connection on the control port and send the
+    /// `AgentRequest::ExecStream` header line. Caller bridges the stream.
+    pub fn open_exec_stream(
+        &self,
+        req: &AgentRequest,
+    ) -> anyhow::Result<nebula_core::backend::VsockStream> {
+        let stream = self.vm.lock().unwrap().vsock_connect(VSOCK_PORT_CONTROL)?;
+        stream.set_read_timeout(None)?;
+        let mut writer = stream.try_clone()?;
+        let mut line = serde_json::to_string(req)?;
+        line.push('\n');
+        writer.write_all(line.as_bytes())?;
+        Ok(stream)
+    }
+
     /// Open the raw shell stream and send the ShellOpen header.
     pub fn open_shell(
         &self,

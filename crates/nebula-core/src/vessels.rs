@@ -260,8 +260,15 @@ pub fn random_mac() -> anyhow::Result<String> {
 // --- agent & worker control ----------------------------------------------------
 
 pub fn agent_request(dir: &Path, req: &AgentRequest) -> anyhow::Result<AgentResponse> {
+    let read_timeout = match req {
+        AgentRequest::Exec { timeout_ms: 0, .. } | AgentRequest::ExecStream { .. } => None,
+        AgentRequest::Exec { timeout_ms, .. } => {
+            Some(Duration::from_millis(*timeout_ms).saturating_add(Duration::from_secs(10)))
+        }
+        _ => Some(Duration::from_secs(30)),
+    };
     let stream = ipc::connect(&dir.join("agent.sock"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(65)))?;
+    stream.set_read_timeout(read_timeout)?;
     let mut writer = stream.try_clone()?;
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
