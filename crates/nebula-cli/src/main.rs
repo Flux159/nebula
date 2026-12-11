@@ -49,9 +49,12 @@ enum Commands {
     },
     /// Show engine status.
     Status,
-    /// Run a command in the Vessel and print its output.
+    /// Run a command in the Vessel and stream its output.
     Exec {
-        #[arg(trailing_var_arg = true, required = true)]
+        /// Kill the command after this many seconds (default: no timeout).
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
     /// Open an interactive shell in the Vessel.
@@ -264,9 +267,12 @@ enum VesselsAction {
     },
     /// Show a vessel's configuration and live state.
     Info { name: String },
-    /// Run a command inside a vessel.
+    /// Run a command inside a vessel and stream its output.
     Exec {
         name: String,
+        /// Kill the command after this many seconds (default: no timeout).
+        #[arg(long)]
+        timeout: Option<u64>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
@@ -326,7 +332,7 @@ fn main() -> anyhow::Result<()> {
         }
         Commands::Down { force } => commands::down(force),
         Commands::Status => commands::status(),
-        Commands::Exec { cmd } => commands::exec(cmd),
+        Commands::Exec { timeout, cmd } => commands::exec(cmd, timeout),
         Commands::Shell => commands::shell(),
         Commands::Logs { follow } => commands::logs(follow),
         Commands::Setup { tool, yes } => {
@@ -425,7 +431,7 @@ fn main() -> anyhow::Result<()> {
             } => vessels::branch(&name, &new_name, snapshot.as_deref(), count),
             VesselsAction::Reset { name, wipe_data } => vessels::reset(&name, wipe_data),
             VesselsAction::Info { name } => vessels::info(&name),
-            VesselsAction::Exec { name, cmd } => vessels::exec(&name, cmd),
+            VesselsAction::Exec { name, timeout, cmd } => vessels::exec(&name, cmd, timeout),
             VesselsAction::Shell { name } => vessels::shell(&name),
             VesselsAction::Display { name } => vessels::display(&name),
         },
@@ -478,6 +484,83 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("vz-worker requires macOS (Virtualization.framework)");
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_exec_default_and_timeout() {
+        let cli = Cli::try_parse_from(["nebula", "exec", "sh", "-c", "echo hi"]).unwrap();
+        match cli.command {
+            Commands::Exec { timeout, cmd } => {
+                assert_eq!(timeout, None);
+                assert_eq!(cmd, vec!["sh", "-c", "echo hi"]);
+            }
+            _ => panic!("expected Exec"),
+        }
+
+        let cli =
+            Cli::try_parse_from(["nebula", "exec", "--timeout", "120", "make", "-j4"]).unwrap();
+        match cli.command {
+            Commands::Exec { timeout, cmd } => {
+                assert_eq!(timeout, Some(120));
+                assert_eq!(cmd, vec!["make", "-j4"]);
+            }
+            _ => panic!("expected Exec"),
+        }
+
+        // Inner command flag with the same name must pass through untouched.
+        let cli = Cli::try_parse_from(["nebula", "exec", "curl", "--timeout", "5"]).unwrap();
+        match cli.command {
+            Commands::Exec { timeout, cmd } => {
+                assert_eq!(timeout, None);
+                assert_eq!(cmd, vec!["curl", "--timeout", "5"]);
+            }
+            _ => panic!("expected Exec"),
+        }
+    }
+
+    #[test]
+    fn parse_vessels_exec_default_and_timeout() {
+        let cli =
+            Cli::try_parse_from(["nebula", "vessels", "exec", "dev", "--", "uname", "-a"]).unwrap();
+        match cli.command {
+            Commands::Vessels {
+                action: VesselsAction::Exec { name, timeout, cmd },
+            } => {
+                assert_eq!(name, "dev");
+                assert_eq!(timeout, None);
+                assert_eq!(cmd, vec!["uname", "-a"]);
+            }
+            _ => panic!("expected Vessels Exec"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "nebula",
+            "vessels",
+            "exec",
+            "dev",
+            "--timeout",
+            "300",
+            "--",
+            "make",
+            "--timeout",
+            "10",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Vessels {
+                action: VesselsAction::Exec { name, timeout, cmd },
+            } => {
+                assert_eq!(name, "dev");
+                assert_eq!(timeout, Some(300));
+                assert_eq!(cmd, vec!["make", "--timeout", "10"]);
+            }
+            _ => panic!("expected Vessels Exec"),
         }
     }
 }

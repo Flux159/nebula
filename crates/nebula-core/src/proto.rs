@@ -39,7 +39,19 @@ pub enum AgentRequest {
         args: Vec<String>,
         #[serde(default)]
         env: Vec<(String, String)>,
+        /// Timeout in milliseconds. `0` means no timeout.
         #[serde(default = "default_exec_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Run a command and stream `ExecEvent` JSON lines until `Exit` or `Error`.
+    /// Consumes the control connection. `timeout_ms == 0` means no timeout.
+    ExecStream {
+        cmd: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+        #[serde(default)]
         timeout_ms: u64,
     },
     /// Power off the guest cleanly.
@@ -110,6 +122,81 @@ pub struct ExecResult {
     pub timed_out: bool,
 }
 
+/// One JSON-line frame streamed by the guest agent in response to
+/// `AgentRequest::ExecStream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum ExecEvent {
+    /// Base64-encoded stdout chunk.
+    Stdout { data: String },
+    /// Base64-encoded stderr chunk.
+    Stderr { data: String },
+    /// Terminal event: command finished or timed out.
+    Exit { exit_code: i32, timed_out: bool },
+    /// Terminal event: command failed to spawn or run.
+    Error { message: String },
+}
+
+/// Standard base64 encoder (RFC 4648) — avoids adding a crate dep to the
+/// guest musl binary while keeping `ExecEvent` chunks binary-safe.
+pub fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard base64 decoder (RFC 4648).
+pub fn b64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    fn val(b: u8) -> Result<u32, &'static str> {
+        match b {
+            b'A'..=b'Z' => Ok((b - b'A') as u32),
+            b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 byte"),
+        }
+    }
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
 /// CLI <-> nebulad protocol (JSON-lines over the daemon's unix socket).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -122,6 +209,16 @@ pub enum DaemonRequest {
     /// Proxy a control request to the guest agent.
     Agent {
         request: AgentRequest,
+    },
+    /// Upgrade this connection to a streaming `ExecEvent` JSON-lines bridge.
+    ExecStream {
+        cmd: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+        #[serde(default)]
+        timeout_ms: u64,
     },
     /// Upgrade this connection to a raw shell byte stream (bridged to vsock).
     Shell {
@@ -146,6 +243,8 @@ pub enum DaemonResponse {
     },
     /// Shell accepted: the stream is now raw bytes both ways.
     ShellStarted,
+    /// ExecStream accepted: the stream now emits `ExecEvent` JSON lines.
+    ExecStarted,
     Stats(StatsView),
     Ok,
     Error {
@@ -288,5 +387,30 @@ mod tests {
             serde_json::to_string(&resp).unwrap(),
             r#"{"result":"error","message":"nope"}"#
         );
+    }
+
+    #[test]
+    fn b64_round_trips_all_lengths() {
+        for sample in [
+            &b""[..],
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello world\n",
+            &[0u8, 1, 2, 127, 128, 254, 255],
+        ] {
+            let enc = b64_encode(sample);
+            assert_eq!(b64_decode(&enc).unwrap(), sample);
+        }
+    }
+
+    #[test]
+    fn exec_event_round_trips() {
+        let ev = ExecEvent::Stdout {
+            data: b64_encode(b"compiling...\n"),
+        };
+        let line = serde_json::to_string(&ev).unwrap();
+        let back: ExecEvent = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, ev);
     }
 }

@@ -607,29 +607,65 @@ pub fn info(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn exec(name: &str, cmd: Vec<String>) -> anyhow::Result<()> {
+pub fn exec(name: &str, cmd: Vec<String>, timeout_secs: Option<u64>) -> anyhow::Result<()> {
     anyhow::ensure!(
         !cmd.is_empty(),
         "usage: nebula vessels exec <name> -- <cmd> [args…]"
     );
     if is_engine(name) {
-        return crate::commands::exec(cmd);
+        return crate::commands::exec(cmd, timeout_secs);
     }
     let dir = dir_of(name)?;
     anyhow::ensure!(live_pid(&dir).is_some(), "vessel `{name}` is not running");
+    let timeout_ms = timeout_secs.unwrap_or(0).saturating_mul(1000);
+
+    // Try streaming exec first (live stdout/stderr, no output cap).
+    let stream = ipc::connect(&dir.join("agent.sock"))?;
+    stream.set_read_timeout(None)?;
+    let mut writer = stream.try_clone()?;
+    let req = AgentRequest::ExecStream {
+        cmd: cmd[0].clone(),
+        args: cmd[1..].to_vec(),
+        env: vec![],
+        timeout_ms,
+    };
+    let mut line = serde_json::to_string(&req)?;
+    line.push('\n');
+    writer.write_all(line.as_bytes())?;
+    match crate::commands::pump_exec_stream(BufReader::new(stream), writer)? {
+        crate::commands::StreamOutcome::Done {
+            exit_code,
+            timed_out,
+        } => {
+            if timed_out {
+                eprintln!("nebula: command timed out");
+            }
+            std::process::exit(exit_code);
+        }
+        crate::commands::StreamOutcome::Unsupported => {}
+    }
+
+    // Fallback for older guest agents that don't know ExecStream.
+    let fallback_timeout_ms = match timeout_secs {
+        Some(s) if s > 0 => s.saturating_mul(1000),
+        _ => crate::commands::FALLBACK_EXEC_TIMEOUT_MS,
+    };
     let resp = agent_request(
         &dir,
         &AgentRequest::Exec {
             cmd: cmd[0].clone(),
             args: cmd[1..].to_vec(),
             env: vec![],
-            timeout_ms: 60_000,
+            timeout_ms: fallback_timeout_ms,
         },
     )?;
     match resp {
         AgentResponse::Exec(r) => {
             print!("{}", r.stdout);
             eprint!("{}", r.stderr);
+            if r.timed_out {
+                eprintln!("nebula: command timed out");
+            }
             std::process::exit(r.exit_code);
         }
         AgentResponse::Error { message } => bail!("exec failed: {message}"),

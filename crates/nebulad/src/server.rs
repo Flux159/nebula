@@ -252,6 +252,31 @@ fn handle(
             };
             respond(&mut writer, &resp)
         }
+        DaemonRequest::ExecStream {
+            cmd,
+            args,
+            env,
+            timeout_ms,
+        } => {
+            let agent_req = AgentRequest::ExecStream {
+                cmd,
+                args,
+                env,
+                timeout_ms,
+            };
+            match vessel.open_exec_stream(&agent_req) {
+                Ok(vsock) => {
+                    respond(&mut writer, &DaemonResponse::ExecStarted)?;
+                    bridge(reader, writer, vsock)
+                }
+                Err(e) => respond(
+                    &mut writer,
+                    &DaemonResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                ),
+            }
+        }
         DaemonRequest::Shell { open } => match vessel.open_shell(&open) {
             Ok(vsock) => {
                 respond(&mut writer, &DaemonResponse::ShellStarted)?;

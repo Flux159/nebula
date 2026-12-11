@@ -8,6 +8,9 @@
 mod agent {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use nebula_core::proto::*;
@@ -319,6 +322,16 @@ mod agent {
                 Err(_) => return,
             }
             let resp = match serde_json::from_str::<AgentRequest>(line.trim()) {
+                Ok(AgentRequest::ExecStream {
+                    cmd,
+                    args,
+                    env,
+                    timeout_ms,
+                }) => {
+                    let timeout = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
+                    handle_exec_stream(reader, writer, &cmd, &args, &env, timeout);
+                    return;
+                }
                 Ok(req) => dispatch(req),
                 Err(e) => AgentResponse::Error {
                     message: format!("bad request: {e}"),
@@ -346,12 +359,16 @@ mod agent {
                 args,
                 env,
                 timeout_ms,
-            } => match exec(&cmd, &args, &env, Duration::from_millis(timeout_ms)) {
-                Ok(r) => AgentResponse::Exec(r),
-                Err(e) => AgentResponse::Error {
-                    message: e.to_string(),
-                },
-            },
+            } => {
+                let timeout = (timeout_ms > 0).then(|| Duration::from_millis(timeout_ms));
+                match exec(&cmd, &args, &env, timeout) {
+                    Ok(r) => AgentResponse::Exec(r),
+                    Err(e) => AgentResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
+            AgentRequest::ExecStream { .. } => unreachable!("handled in handle_control"),
             AgentRequest::ServiceCtl { name, action } => {
                 if name != "k3s" {
                     return AgentResponse::Error {
@@ -449,13 +466,13 @@ mod agent {
         })
     }
 
-    fn exec(
+    fn spawn_exec_child(
         cmd: &str,
         args: &[String],
         env: &[(String, String)],
-        timeout: Duration,
-    ) -> std::io::Result<ExecResult> {
-        let mut child = std::process::Command::new(cmd)
+    ) -> std::io::Result<std::process::Child> {
+        let mut command = std::process::Command::new(cmd);
+        command
             .args(args)
             .env(
                 "PATH",
@@ -465,33 +482,284 @@ mod agent {
             .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+            .stderr(std::process::Stdio::piped());
+        // Place the child in its own process group (pgid == pid) so a timeout
+        // or client disconnect kills spawned build/compiler subprocesses too.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            });
+        }
+        command.spawn()
+    }
+
+    fn kill_process_group(pid: u32) {
+        let pgid = pid as libc::pid_t;
+        if pgid > 0 {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+                libc::kill(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Drain a child pipe concurrently so the child can never deadlock on a
+    /// full 64 KiB kernel pipe buffer, retaining at most `cap` bytes.
+    fn drain_capped<R: Read + Send + 'static>(
+        mut reader: R,
+        cap: usize,
+    ) -> (
+        Arc<Mutex<Vec<u8>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let buf_t = buf.clone();
+        let done_t = done.clone();
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut b = buf_t.lock().unwrap();
+                        if b.len() < cap {
+                            let take = (cap - b.len()).min(n);
+                            b.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+            done_t.store(true, Ordering::SeqCst);
+        });
+        (buf, done, handle)
+    }
+
+    fn exec(
+        cmd: &str,
+        args: &[String],
+        env: &[(String, String)],
+        timeout: Option<Duration>,
+    ) -> std::io::Result<ExecResult> {
+        let mut child = spawn_exec_child(cmd, args, env)?;
+        let pid = child.id();
+
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
+        let (stdout_buf, stdout_done, stdout_t) = drain_capped(stdout_pipe, OUTPUT_CAP);
+        let (stderr_buf, stderr_done, stderr_t) = drain_capped(stderr_pipe, OUTPUT_CAP);
+
+        let mut timed_out = false;
+        let status = match timeout {
+            None => child.wait()?,
+            Some(limit) => {
+                let start = Instant::now();
+                loop {
+                    match child.try_wait()? {
+                        Some(st) => break st,
+                        None if start.elapsed() >= limit => {
+                            timed_out = true;
+                            kill_process_group(pid);
+                            break child.wait()?;
+                        }
+                        None => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+            }
+        };
+
+        if !timed_out {
+            let _ = stdout_t.join();
+            let _ = stderr_t.join();
+        } else {
+            // Brief grace so the pipes drain after SIGKILL; avoid hanging if a
+            // setsid() escapee still holds an inherited pipe fd open.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let to_string = |buf: &Arc<Mutex<Vec<u8>>>| -> String {
+            let b = buf.lock().unwrap();
+            String::from_utf8_lossy(&b).into_owned()
+        };
+        Ok(ExecResult {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: to_string(&stdout_buf),
+            stderr: to_string(&stderr_buf),
+            timed_out,
+        })
+    }
+
+    fn write_exec_event(writer: &mut std::fs::File, ev: &ExecEvent) -> std::io::Result<()> {
+        let mut line = serde_json::to_string(ev).expect("serialize ExecEvent");
+        line.push('\n');
+        writer.write_all(line.as_bytes())?;
+        writer.flush()
+    }
+
+    /// Streaming exec: runs `cmd`, streams base64 stdout/stderr chunks as
+    /// `ExecEvent` JSON lines in real time (no output cap), and kills the
+    /// process group on timeout or client disconnect. Consumes the connection.
+    fn handle_exec_stream(
+        mut conn_reader: BufReader<std::fs::File>,
+        mut conn_writer: std::fs::File,
+        cmd: &str,
+        args: &[String],
+        env: &[(String, String)],
+        timeout: Option<Duration>,
+    ) {
+        let mut child = match spawn_exec_child(cmd, args, env) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = write_exec_event(
+                    &mut conn_writer,
+                    &ExecEvent::Error {
+                        message: e.to_string(),
+                    },
+                );
+                return;
+            }
+        };
+        let pid = child.id();
+        let shutdown_handle = conn_writer.try_clone().ok();
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        // Watch for client disconnect (e.g. Ctrl-C on the host) even when the
+        // child is silent and not producing output.
+        let watcher = {
+            let cancelled = cancelled.clone();
+            let finished = finished.clone();
+            std::thread::spawn(move || {
+                let mut byte = [0u8; 1];
+                loop {
+                    match conn_reader.read(&mut byte) {
+                        Ok(0) | Err(_) => {
+                            if !finished.load(Ordering::SeqCst) {
+                                cancelled.store(true, Ordering::SeqCst);
+                                kill_process_group(pid);
+                            }
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            })
+        };
+
+        // Bounded channel provides backpressure if output outpaces the host.
+        let (tx, rx) = mpsc::sync_channel::<ExecEvent>(64);
+
+        let spawn_pump =
+            |mut pipe: Box<dyn Read + Send>, is_stderr: bool, tx: mpsc::SyncSender<ExecEvent>| {
+                let done = Arc::new(AtomicBool::new(false));
+                let done_t = done.clone();
+                let handle = std::thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match pipe.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let data = b64_encode(&buf[..n]);
+                                let ev = if is_stderr {
+                                    ExecEvent::Stderr { data }
+                                } else {
+                                    ExecEvent::Stdout { data }
+                                };
+                                if tx.send(ev).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    done_t.store(true, Ordering::SeqCst);
+                });
+                (done, handle)
+            };
+
+        let stdout_pipe = child.stdout.take().expect("stdout piped");
+        let stderr_pipe = child.stderr.take().expect("stderr piped");
+        let (stdout_done, stdout_t) = spawn_pump(Box::new(stdout_pipe), false, tx.clone());
+        let (stderr_done, stderr_t) = spawn_pump(Box::new(stderr_pipe), true, tx.clone());
+
+        let writer_t = {
+            let cancelled = cancelled.clone();
+            std::thread::spawn(move || loop {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ev) => {
+                        let is_terminal =
+                            matches!(ev, ExecEvent::Exit { .. } | ExecEvent::Error { .. });
+                        if write_exec_event(&mut conn_writer, &ev).is_err() {
+                            cancelled.store(true, Ordering::SeqCst);
+                            kill_process_group(pid);
+                            break;
+                        }
+                        if is_terminal {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancelled.load(Ordering::SeqCst) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            })
+        };
 
         let start = Instant::now();
         let mut timed_out = false;
-        loop {
-            match child.try_wait()? {
-                Some(_) => break,
-                None if start.elapsed() >= timeout => {
-                    timed_out = true;
-                    let _ = child.kill();
-                    break;
-                }
-                None => std::thread::sleep(Duration::from_millis(10)),
+        let status = loop {
+            if cancelled.load(Ordering::SeqCst) {
+                kill_process_group(pid);
+                break child.wait();
             }
-        }
-        let out = child.wait_with_output()?;
-        let cap = |mut v: Vec<u8>| {
-            v.truncate(OUTPUT_CAP);
-            String::from_utf8_lossy(&v).into_owned()
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) if timeout.is_some_and(|limit| start.elapsed() >= limit) => {
+                    timed_out = true;
+                    kill_process_group(pid);
+                    break child.wait();
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => break Err(e),
+            }
         };
-        Ok(ExecResult {
-            exit_code: out.status.code().unwrap_or(-1),
-            stdout: cap(out.stdout),
-            stderr: cap(out.stderr),
-            timed_out,
-        })
+
+        if !cancelled.load(Ordering::SeqCst) {
+            if !timed_out {
+                let _ = stdout_t.join();
+                let _ = stderr_t.join();
+            } else {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while (!stdout_done.load(Ordering::SeqCst) || !stderr_done.load(Ordering::SeqCst))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+            let _ = tx.send(ExecEvent::Exit {
+                exit_code,
+                timed_out,
+            });
+        }
+
+        drop(tx);
+        let _ = writer_t.join();
+        finished.store(true, Ordering::SeqCst);
+        if let Some(h) = shutdown_handle {
+            unsafe { libc::shutdown(h.as_raw_fd(), libc::SHUT_RDWR) };
+        }
+        let _ = watcher.join();
     }
 
     /// Shell stream: first line is a ShellOpen JSON, then raw pty bytes both ways.
